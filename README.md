@@ -1,6 +1,6 @@
 # opencode-free-proxy
 
-Free AI models from [OpenCode](https://opencode.ai) (the Zen API free tier), exposed as standard OpenAI and Anthropic APIs. Works with any tool that speaks those formats: opencode CLI, Cursor, Claude Code, Cline, aider, [oh-my-pi](docs/omp.md), raw `curl`, etc.
+Free AI models from [OpenCode](https://opencode.ai) (the Zen API free tier), exposed as standard OpenAI and Anthropic APIs. Works with any tool that speaks those formats: opencode CLI, Cursor, Claude Code, aider, [oh-my-pi](docs/omp.md), raw `curl`, etc.
 
 ## Quick start (Windows)
 
@@ -9,28 +9,34 @@ pip install -r requirements.txt
 start.bat
 ```
 
-A standalone `dist\opencode-free-proxy.exe` (~12 MB) is also provided — same defaults (port 6446 + proxy pool), no Python required. Rebuild it with `pyinstaller --onefile --exclude-module fastapi server.py` (see the full exclude list in git history).
+A standalone `dist\opencode-free-proxy.exe` (~12 MB) is also provided — port 6446, no Python required. Rebuild it with `pyinstaller --onefile --exclude-module fastapi server.py` (see the full exclude list in git history).
 
-`start.bat` runs `python server.py` — the defaults are `--port 6446 --proxy-pool`, so the rotating SOCKS5 proxy pool is on by default (recommended — free-tier rate limits per IP are aggressive). Use `start-simple.bat` (equivalent to `python server.py --no-proxy-pool`) for direct connections without a proxy.
+`start.bat` sets `ZEN_SIDECAR_URL=http://127.0.0.1:6456` and runs `python server.py` (SOCKS5 egress on): Zen traffic goes to the Bun sidecar, whose upstream fetches ride a local HTTP CONNECT bridge to the local WARP-backed SOCKS5 tunnel (see below). `start-simple.bat` runs `python server.py --no-proxy-pool` (sidecar egresses directly from this machine's IP; works, but no IP rotation).
 
-`stop.bat` kills the server on port 6446.
+`stop.bat` kills the server on port 6446, the Zen sidecar on 6456 and the WARP SOCKS5 tunnel on 25344.
 
 Server is at `http://localhost:6446`.
+
+### Zen sidecar — zen-proxy (Bun)
+
+The Zen free tier only accepts Bun's TLS handshake and the current OpenCode v2.6.x wire shape (endpoint `/inference/openai/v1`, the ~12 KB harness preamble, the full 12-tool manifest, CLI identity + `b3`/`traceparent`). Python/httpx cannot produce that, so `server.py` starts `sidecar/zen-proxy.mjs` (vendored from [12errh/zen-proxy](https://github.com/12errh/zen-proxy), MIT, captured from OpenCode v2.6.4 — see `sidecar/NOTICE.md`) under [Bun](https://bun.sh) on `127.0.0.1:6456` (log: `sidecar/sidecar.log`) and relays Zen-bound `/v1/*` and Ollama requests to it unchanged. `/v1/models` and `/health` stay on this server. zen-proxy auto-picks the current OpenCode release as its User-Agent.
+
+Egress (WARP SOCKS5 exit): with SOCKS5 egress on, `server.py` listens on `127.0.0.1:6457` as an HTTP CONNECT bridge and starts the sidecar with `HTTPS_PROXY=http://127.0.0.1:6457`; Bun keeps doing end-to-end TLS. `warp_egress.py` provides the local SOCKS5 exit: `wgcf` registers a free Cloudflare WARP WireGuard identity and `wireproxy` exposes it on `127.0.0.1:25344` as a SOCKS5 proxy (quota-probed at startup with `sidecar/quota_probe.mjs`). A `429` from that exit clears it, drops its tunnel, and re-registers a new WARP identity until the official-shape probe returns 200. Public proxy-list scraping/verification was removed because every public exit answers `429 FreeUsageLimitError`.
+
+Setup: install Bun (`powershell -c "irm bun.sh/install.ps1 | iex"`; looked up on PATH or `%USERPROFILE%\.bun\bin\bun.exe`; no `bun install` needed - zero dependencies), and place `wgcf.exe` ([ViRb3/wgcf](https://github.com/ViRb3/wgcf/releases)) + `wireproxy.exe` ([windtf/wireproxy](https://github.com/windtf/wireproxy/releases)) in `data\warp\` (not committed; delete `data\warp\wgcf-account.toml` to force a new WARP identity). Env: `ZEN_SIDECAR_AUTOSTART=0` to manage the sidecar yourself, `OPENCODE_WARP_SOCKS5=0` to disable the WARP SOCKS5 exit. Zen runs only through the Bun sidecar: without `ZEN_SIDECAR_URL` (or if the sidecar is unreachable) Zen requests return `503`/`502`.
 
 ## CLI arguments
 
 ```bash
-python server.py                    # default: port 6446 + proxy pool
-python server.py --no-proxy-pool    # direct connections
-python server.py --port 8080 --proxy socks5://127.0.0.1:9150
+python server.py                    # default: port 6446 + WARP SOCKS5 egress (start.bat)
+python server.py --no-proxy-pool    # direct sidecar egress (start-simple.bat)
 ```
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--port` | `6446` | Listen port |
 | `--host` | `0.0.0.0` | Listen host |
-| `--proxy` | _(none)_ | Static SOCKS5 proxy (e.g. `socks5://127.0.0.1:9150`) |
-| `--proxy-pool` | on | Rotating SOCKS5 proxy pool with transport-failure and per-proxy 429 rotation (`--no-proxy-pool` disables) |
+| `--proxy-pool` | on | Route sidecar traffic through the local WARP SOCKS5 exit via the egress bridge (`--no-proxy-pool` = sidecar egresses directly) |
 | `--api-key` | _(none)_ | API key for client auth (see env vars) |
 
 ## Environment variables
@@ -38,15 +44,16 @@ python server.py --port 8080 --proxy socks5://127.0.0.1:9150
 | Variable | What |
 |----------|------|
 | `PORT` / `HOST` | Override listen port/host |
-| `SOCKS5_PROXY` | Static SOCKS5 proxy (used when the proxy pool is off) |
-| `OPENCODE_PROXY_POOL` | `0`/`false` to disable the proxy pool via env |
-| `OPENCODE_PROXY_PORT_FILTER` | Enabled by default; set `0`/`false` to allow proxy ports other than `4145` and `1080` |
-| `LOCAL_KEY` / `API_KEY` | API key for client auth; if unset, the server accepts any request |
+| `OPENCODE_PROXY_POOL` | `0`/`false` to disable the SOCKS5 egress bridge via env |
+| `OPENCODE_WARP_SOCKS5` | On by default (with SOCKS5 egress): `warp_egress.py` keeps the local WARP-backed SOCKS5 exit on `127.0.0.1:25344`; `0` disables it |
+| `OPENCODE_WARP_SOCKS_PORT` | Local wireproxy SOCKS5 port (default `25344`) |
+| `OPENCODE_WARP_DIR` | Where `wgcf.exe`/`wireproxy.exe` and the WARP account/config live (default `data\warp`) |
+| `LOCAL_KEY` / `API_KEY` | API key for client auth (all routes incl. `/health` and `/v1/models`); if unset, only loopback clients are accepted, other hosts get 401 |
 | `OPENCODE_ENABLE_EXA=1` | Enables the `websearch` tool for opencode CLI (set in `start.bat`) |
 
 ## Models
 
-The model list is fetched dynamically from the Zen API (`opencode.ai/inference/v1/models`) and enriched with context limits / modalities from `models.dev`. It refreshes every 5 hours. Typical free models:
+The model list is fetched dynamically from the Zen API (`opencode.ai/inference/v1/models`) and enriched with context limits from `models.dev`. All Zen free models are advertised as text-only: the upstream free gateway rejects multimodal input (`400 multimodal processing is not enabled`). It refreshes every 12 hours. Typical free models:
 
 - `space-bunny-free` (text + image, 1M context, 512K output — best specs)
 - `mimo-v2.6-flash-free` / `mimo-v2.5-free` (text + image, reasoning)
@@ -148,109 +155,6 @@ Your tool (opencode CLI, Cursor, curl, etc.)
 
 > **Sessions**: the proxy hashes the message prefix to reuse the upstream session, so multi-turn conversations stay coherent.
 
-## Cline (free tier + key slots)
-
-In addition to the Zen-tier models, the
-proxy serves Cline models directly from
-[Cline](https://api.cline.bot/api/v1) (OpenAI-compatible, SSE streaming,
-direct-only — never through the SOCKS pool). Address a Cline model with the
-`cline/` prefix, e.g. `cline/cline-free/kimi-k3`. Model IDs pass through
-unchanged — the `cline/` routing prefix is stripped but the upstream ID
-(including the `cline-free/` segment) is never rewritten; requests send IDs
-verbatim.
-
-### Free tier: device login
-
-The free tier uses per-user login slots (a faithful port of pi-freeflow's
-Cline FREE tier). Log in with the device flow — no pasting tokens:
-
-```bash
-python cline_login.py [--slot default]
-```
-
-This prints a code + browser URLs; approve in the browser and the login is
-saved into `cline-pool.json` (repo root, gitignored, 0600, with a
-largest-wins `.bak` recovery copy). Log in once per Cline account; requests
-rotate across all saved slots (active-slot first, daily-capped slots last —
-capped slots are still tried). A slot that serves a turn becomes active, its
-usage counters bump, and its cap clears. Stale bearers refresh once
-pre-attempt (transient faults keep the stale bearer); a 401/403 refreshes
-once then retries, skipping the slot on a dead grant. Duplicate accounts are
-refused (same WorkOS account id, else email, else identical bearer).
-
-Free canonical IDs (served by login slots, daily caps per account):
-
-- `cline/cline-free/deepseek-v4.1-flash`
-- `cline/cline-free/muse-spark-1.3-contributor`
-- `cline/z-ai/glm-5.3-flash`
-- `cline/cline-free/kimi-k3`
-- `cline/cline-free/solar-pro4`
-
-Friendly slugs (`cline/deepseek-v4.1-flash`, `cline/solar-pro4`,
-`cline/kimi-k3`) resolve to the canonical free IDs. Every Cline request
-carries the full desktop-client identity set (`HTTP-Referer:
-https://cline.bot`, `X-Title: Cline`, `X-IS-MULTIROOT: false`,
-`X-CLIENT-TYPE: cline-desktop`, `X-CLIENT-VERSION: 3.5.54`, `User-Agent:
-Cline/3.5.54`) — required: `cline-free/*` answers 403 to a bare bearer.
-
-```bash
-curl http://localhost:6446/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "cline/cline-free/kimi-k3",
-    "messages": [{"role": "user", "content": "Hello"}],
-    "stream": true
-  }'
-```
-
-### Key slots (paying keys)
-
-`cline-api-keys.txt` (same folder as `server.py`) still works: one key per
-line (any non-empty line not starting with `#`; `workos:`, JWT, `clp_`, and
-`sk_` forms accepted). Keys auto-import as `key-N` slots (no refresh/expiry),
-merged with the JSON pool and deduped by token. Key slots serve the
-ClinePass + usage-billing IDs:
-
-- `cline/cline-pass/glm-5.3`, `cline-pass/glm-5.3-flash`,
-  `cline-pass/kimi-k3`, `cline-pass/deepseek-v4-pro`,
-  `cline-pass/deepseek-v4.1-flash`, `cline-pass/mimo-v2.5`,
-  `cline-pass/mimo-v2.5-pro`, `cline-pass/minimax-m3`,
-  `cline-pass/muse-spark-1.3-contributor`, `cline-pass/qwen3.8-max`,
-  `cline-pass/qwen3.7-max`, `cline-pass/qwen3.7-plus`
-- `cline/anthropic/claude-sonnet-4-6`, `cline/google/gemini-2.5-pro`,
-  `cline/deepseek/deepseek-chat`, `cline/openai/gpt-4o`,
-  `cline/minimax/minimax-m2.5` (usage billing)
-
-The paying IDs keep working as passthrough for key slots. Retired IDs
-(`glm-5.2`, `kimi-k2.7-code`, `kimi-k2.6`, `deepseek-v4-flash`) have no
-aliases and pass through as-is so Cline errors on them itself.
-`GET /v1/models` dynamically discovers IDs from the Cline `/models` endpoint
-when a slot is loaded, merged with the hardcoded list (which carries the
-`cline-pass/*` IDs the live endpoint omits) — never wiped on empty.
-`POST /v1/messages` (Anthropic) is supported the same way (convert to OpenAI, call Cline, convert back).
-
-Error map: `401/403` auth, `429` rate-limit (a body saying `free limit
-reached on model ... try again in ...` parks that slot+requested-model until
-the parsed reset; bare numbers mean hours), `402` exhausted (hint: top up at
-app.cline.bot / not subscribed), `5xx` server.
-
-Check slot status with:
-
-```
-curl http://localhost:6446/health   # cline_slots: <count>, cline_models: [...]
-curl http://localhost:6446/v1/models # cline/* entries list available Cline routes
-```
-
-- **Proxy pool**: on by default, SOCKS5 proxies are scraped from public lists, verified, and rotated. A proxy gets one transport retry, then is blacklisted after its second transport failure; `429` responses temporarily skip the current proxy so the caller can retry through another IP.
-- **Auth headers**: the proxy adds the headers the inference gateway requires (reverse-engineered from the opencode binary). `Authorization: Bearer public` is REQUIRED upstream since the `/zen/v1` → `/inference/v1` migration; `x-opencode-request` is deliberately NOT sent (the gateway 403s on it):
-
-```
-Authorization: Bearer public
-User-Agent: opencode/1.15.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.13
-x-opencode-client: cli
-x-opencode-project: global
-x-opencode-session: ses_<unique_id>
-```
 
 ## Client configuration
 
@@ -300,8 +204,7 @@ models):
 Notes:
 
 - The `id` must match the model the proxy serves (Zen free slugs like
-  `big-pickle`, or `cline/<id>` for Cline models). The picker key is
-  `local-openai/<id>`.
+  `big-pickle`). The picker key is `local-openai/<id>`.
 - `modalities.input` with `"image"` (plus `attachment: true`) is what makes
   opencode allow image attachments; models without it are text-only and opencode
   will refuse images for them.
@@ -342,7 +245,6 @@ modelRoles:
   vision: opencode-local/space-bunny-free:auto
 ```
 
-Cline models ride the same provider (`opencode-local/cline/cline-free/kimi-k3:auto`).
 
 ## License
 

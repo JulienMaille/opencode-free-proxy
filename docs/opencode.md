@@ -99,8 +99,8 @@ true` for image models):
 ## Gotchas
 
 - **Restart required** — opencode reads `opencode.jsonc` once at startup.
-- **`id` must match the proxy slug** — a Zen free slug (`big-pickle`) or a Cline
-  route (`cline/<id>`). The picker key is `local-openai/<id>`.
+- **`id` must match the proxy slug** - a Zen free slug (`big-pickle`). The picker
+  key is `local-openai/<id>`.
 - **Images** — only models with `"image"` in `modalities.input` (plus
   `attachment: true`) accept attachments; the rest are text-only.
 - **Damaged default** — if the root `model` names a removed model, opencode falls

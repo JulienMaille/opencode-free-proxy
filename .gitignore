@@ -4,6 +4,8 @@ api-keys.json
 __pycache__/
 *.pyc
 *.bak
+*.bak-*
+nvidia-api-keys*
 data/
 proxy.log
 tokens.json
@@ -19,9 +21,11 @@ diag/
 .tmp*
 icon.ico
 icon_preview.png
-cline-api-keys.txt
-cline-pool.json
-cline-pool.json.bak
+sidecar/node_modules/
+sidecar/api-keys.json
+sidecar/oc-keys.json
+sidecar/zen-proxy.json
+sidecar/.zen-proxy-cache/
 # results/ may contain real keys; never commit
 results/
 
